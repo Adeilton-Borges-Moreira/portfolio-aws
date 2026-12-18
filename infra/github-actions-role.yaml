@@ -1,0 +1,93 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Role IAM que o GitHub Actions assume via OIDC para publicar o site
+  (sync no S3 + invalidacao no CloudFront), sem chaves de acesso
+  estaticas. Crie depois da stack principal, usando os outputs dela.
+
+Parameters:
+  GitHubRepository:
+    Type: String
+    Description: Repositorio no formato dono/nome (ex. Adeilton-Borges-Moreira/portfolio-aws).
+    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+  GitHubBranch:
+    Type: String
+    Default: main
+    Description: Branch autorizada a fazer deploy.
+  BucketName:
+    Type: String
+    Description: Bucket do site (output BucketName da stack principal).
+  DistributionId:
+    Type: String
+    Description: ID da distribuicao CloudFront (output DistributionId da stack principal).
+  CreateOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      true cria o provedor OIDC do GitHub na conta. Use false se a conta
+      ja tiver um provedor para token.actions.githubusercontent.com
+      (so pode existir um por conta).
+
+Conditions:
+  ShouldCreateOidcProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: ShouldCreateOidcProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      # Thumbprints publicados pelo GitHub para o provedor OIDC.
+      ThumbprintList:
+        - 6938fd4d98bab03faadb97b34396831e3780aea1
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-github-deploy"
+      Description: Deploy do portfolio via GitHub Actions (OIDC, sem chaves estaticas)
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # Somente este repositorio, nesta branch, pode assumir a role.
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubRepository}:ref:refs/heads/${GitHubBranch}"
+      Policies:
+        - PolicyName: PublicarSite
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListarBucket
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${BucketName}"
+              - Sid: SincronizarObjetos
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub "arn:aws:s3:::${BucketName}/*"
+              - Sid: InvalidarCache
+                Effect: Allow
+                Action: cloudfront:CreateInvalidation
+                Resource: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${DistributionId}"
+      Tags:
+        - Key: Project
+          Value: portfolio-aws
+        - Key: ManagedBy
+          Value: cloudformation
+
+Outputs:
+  DeployRoleArn:
+    Description: ARN da role. Use na variavel AWS_ROLE_ARN do GitHub Actions.
+    Value: !GetAtt DeployRole.Arn
