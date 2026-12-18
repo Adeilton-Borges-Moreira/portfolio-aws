@@ -1,0 +1,270 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Site estatico (portfolio) em S3 privado atras de CloudFront com
+  Origin Access Control (OAC), HTTPS com certificado ACM e DNS no
+  Route 53 (apex + www, registros alias A e AAAA).
+  Antes desta stack, crie o certificado com infra/certificate.yaml
+  em us-east-1 e passe o ARN em CertificateArn.
+
+Parameters:
+  DomainName:
+    Type: String
+    Description: Dominio principal do site, sem www (ex. exemplo.com.br).
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]*\\.[a-z]{2,}$"
+    ConstraintDescription: Informe um dominio valido, em minusculas e sem esquema (https://).
+  HostedZoneId:
+    Type: String
+    Description: ID da hosted zone publica do dominio no Route 53 (ex. Z0123456789ABCDEFGHIJ).
+  CertificateArn:
+    Type: String
+    Description: >
+      ARN do certificado ACM (apex + www) emitido em us-east-1.
+      Gere com a stack infra/certificate.yaml.
+    AllowedPattern: "^arn:aws:acm:us-east-1:[0-9]{12}:certificate/.+$"
+    ConstraintDescription: O certificado precisa estar em us-east-1 para uso no CloudFront.
+  BucketName:
+    Type: String
+    Default: ""
+    Description: >
+      Nome do bucket S3 (globalmente unico, minusculas). Deixe vazio
+      para o CloudFormation gerar um nome automaticamente.
+  PriceClass:
+    Type: String
+    Default: PriceClass_All
+    AllowedValues:
+      - PriceClass_100
+      - PriceClass_200
+      - PriceClass_All
+    Description: >
+      PriceClass_All inclui edge locations na America do Sul (menor
+      latencia para o Brasil) e e a opcao de maior custo por GB.
+      PriceClass_100 e a mais barata, mas nao usa edges sul-americanas.
+
+Conditions:
+  UseCustomBucketName: !Not [!Equals [!Ref BucketName, ""]]
+
+Resources:
+  # ------------------------------------------------------------------
+  # Bucket S3 privado: ninguem acessa direto; so o CloudFront, via OAC.
+  # ------------------------------------------------------------------
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !If [UseCustomBucketName, !Ref BucketName, !Ref "AWS::NoValue"]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              # SSE-S3 (AES256): simples e sem custo de KMS. Com SSE-KMS
+              # seria preciso liberar a chave para o CloudFront na key policy.
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpirarVersoesAntigas
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+          - Id: AbortarUploadsIncompletos
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - Key: Project
+          Value: portfolio-aws
+        - Key: ManagedBy
+          Value: cloudformation
+
+  # Origin Access Control: o CloudFront assina as requisicoes ao S3 (SigV4).
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-oac"
+        Description: OAC do bucket do portfolio
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # Headers de seguranca aplicados a todas as respostas.
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub "${AWS::StackName}-security-headers"
+        Comment: HSTS, anti-clickjacking, nosniff e CSP do portfolio
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: true
+            Preload: true
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+          XSSProtection:
+            ModeBlock: true
+            Protection: true
+            Override: true
+          ContentSecurityPolicy:
+            # O site e um HTML unico com CSS/JS inline, imagem em data:
+            # e fontes do Google Fonts; a CSP reflete exatamente isso.
+            ContentSecurityPolicy: >-
+              default-src 'self'; img-src 'self' data:;
+              style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+              font-src https://fonts.gstatic.com;
+              script-src 'self' 'unsafe-inline'; connect-src 'self';
+              base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+            Override: true
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "Portfolio - ${DomainName}"
+        Aliases:
+          - !Ref DomainName
+          - !Sub "www.${DomainName}"
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: !Ref PriceClass
+        Origins:
+          - Id: S3Origin
+            # Endpoint REST regional do bucket (nao o website endpoint):
+            # e o que permite bucket privado com OAC.
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          Compress: true
+          # Cache policy gerenciada "CachingOptimized" da AWS.
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+        # Site de pagina unica: qualquer rota desconhecida volta para a
+        # pagina inicial em vez de mostrar o XML de erro do S3.
+        # (Bucket privado responde 403 para objeto inexistente, nao 404.)
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 60
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 60
+        ViewerCertificate:
+          AcmCertificateArn: !Ref CertificateArn
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+      Tags:
+        - Key: Project
+          Value: portfolio-aws
+        - Key: ManagedBy
+          Value: cloudformation
+
+  # So esta distribuicao pode ler os objetos do bucket.
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${SiteBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+
+  # ------------------------------------------------------------------
+  # DNS: alias para o CloudFront (apex nao aceita CNAME; alias resolve).
+  # Z2FDTNDATAQYW2 e o hosted zone ID fixo do CloudFront.
+  # ------------------------------------------------------------------
+  ApexRecordA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        HostedZoneId: Z2FDTNDATAQYW2
+        DNSName: !GetAtt Distribution.DomainName
+        EvaluateTargetHealth: false
+
+  ApexRecordAAAA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: AAAA
+      AliasTarget:
+        HostedZoneId: Z2FDTNDATAQYW2
+        DNSName: !GetAtt Distribution.DomainName
+        EvaluateTargetHealth: false
+
+  WwwRecordA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub "www.${DomainName}"
+      Type: A
+      AliasTarget:
+        HostedZoneId: Z2FDTNDATAQYW2
+        DNSName: !GetAtt Distribution.DomainName
+        EvaluateTargetHealth: false
+
+  WwwRecordAAAA:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub "www.${DomainName}"
+      Type: AAAA
+      AliasTarget:
+        HostedZoneId: Z2FDTNDATAQYW2
+        DNSName: !GetAtt Distribution.DomainName
+        EvaluateTargetHealth: false
+
+Outputs:
+  BucketName:
+    Description: Bucket do site. Use na variavel S3_BUCKET do GitHub Actions.
+    Value: !Ref SiteBucket
+  DistributionId:
+    Description: ID da distribuicao. Use na variavel CLOUDFRONT_DISTRIBUTION_ID do GitHub Actions.
+    Value: !Ref Distribution
+  DistributionDomainName:
+    Description: Dominio padrao do CloudFront (para teste antes do DNS propagar).
+    Value: !GetAtt Distribution.DomainName
+  SiteUrl:
+    Description: URL final do site.
+    Value: !Sub "https://${DomainName}"
