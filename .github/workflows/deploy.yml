@@ -1,0 +1,55 @@
+name: Deploy do site (S3 + CloudFront)
+
+# Publica a pasta site/ a cada push na branch main que altere o site
+# (ou manualmente, pelo botao "Run workflow" na aba Actions).
+# Autenticacao na AWS via OIDC: nenhuma chave de acesso fica no GitHub.
+#
+# Variaveis necessarias (Settings > Secrets and variables > Actions > Variables):
+#   AWS_ROLE_ARN                ARN da role criada por infra/github-actions-role.yaml
+#   AWS_REGION                  Regiao do bucket (ex.: sa-east-1)
+#   S3_BUCKET                   Nome do bucket (output da stack principal)
+#   CLOUDFRONT_DISTRIBUTION_ID  ID da distribuicao (output da stack principal)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+# OIDC exige id-token: write; o restante fica somente leitura.
+permissions:
+  id-token: write
+  contents: read
+
+# Evita dois deploys simultaneos disputando o bucket.
+concurrency:
+  group: deploy-site
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Sync para o S3 e invalidacao do CloudFront
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar o repositorio
+        uses: actions/checkout@v4
+
+      - name: Autenticar na AWS via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Sincronizar site/ com o bucket
+        run: |
+          aws s3 sync site/ "s3://${{ vars.S3_BUCKET }}" \
+            --delete \
+            --cache-control "public, max-age=300"
+
+      - name: Invalidar o cache do CloudFront
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id "${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}" \
+            --paths "/*"
