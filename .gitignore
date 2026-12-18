@@ -1,0 +1,22 @@
+# Segredos e credenciais — nunca versionar
+.env
+.env.*
+*.pem
+*.key
+credentials
+.aws/
+
+# Parametros locais de deploy (valores reais da sua conta)
+infra/params*.json
+infra/*.local.yaml
+
+# Sistema operacional e editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Temporarios
+*.log
+tmp/
