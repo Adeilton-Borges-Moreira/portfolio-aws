@@ -1,0 +1,44 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Certificado ACM para o site portfolio (apex + www).
+  IMPORTANTE: crie esta stack na regiao us-east-1 (N. Virginia).
+  O CloudFront so aceita certificados ACM emitidos em us-east-1,
+  independentemente da regiao do bucket S3.
+
+Parameters:
+  DomainName:
+    Type: String
+    Description: Dominio principal do site, sem www (ex. exemplo.com.br).
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]*\\.[a-z]{2,}$"
+    ConstraintDescription: Informe um dominio valido, em minusculas e sem esquema (https://).
+  HostedZoneId:
+    Type: String
+    Description: >
+      ID da hosted zone publica do dominio no Route 53 (ex. Z0123456789ABCDEFGHIJ).
+      Com ele, o ACM cria os registros DNS de validacao automaticamente.
+
+Resources:
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref DomainName
+      SubjectAlternativeNames:
+        - !Sub "www.${DomainName}"
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref DomainName
+          HostedZoneId: !Ref HostedZoneId
+        - DomainName: !Sub "www.${DomainName}"
+          HostedZoneId: !Ref HostedZoneId
+      Tags:
+        - Key: Project
+          Value: portfolio-aws
+        - Key: ManagedBy
+          Value: cloudformation
+
+Outputs:
+  CertificateArn:
+    Description: ARN do certificado. Use como parametro CertificateArn da stack principal (infra/template.yaml).
+    Value: !Ref Certificate
+    Export:
+      Name: !Sub "${AWS::StackName}-CertificateArn"
