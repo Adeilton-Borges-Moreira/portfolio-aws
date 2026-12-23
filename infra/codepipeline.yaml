@@ -1,0 +1,249 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Deploy do portfolio via AWS CodePipeline V2 + CodeBuild.
+  O GitHub e acessado por uma conexao AWS CodeConnections (GitHub App),
+  sem token pessoal e sem chaves AWS no GitHub. O CodeBuild assume uma
+  role com permissao minima para sincronizar o bucket do site e invalidar
+  o CloudFront.
+
+Parameters:
+  ConnectionArn:
+    Type: String
+    Description: >
+      ARN da conexao GitHub criada em Developer Tools > Settings >
+      Connections, ja autorizada (status Available). Selecione somente o
+      repositorio portfolio-aws ao instalar o GitHub App.
+    AllowedPattern: "^arn:aws:(codeconnections|codestar-connections):[a-z0-9-]+:[0-9]{12}:connection/.+$"
+  FullRepositoryId:
+    Type: String
+    Default: Adeilton-Borges-Moreira/portfolio-aws
+    Description: Repositorio no formato dono/repositorio.
+  BranchName:
+    Type: String
+    Default: main
+    Description: Branch que dispara o deploy.
+  SiteBucketName:
+    Type: String
+    Description: Bucket do site (output BucketName da stack principal).
+  DistributionId:
+    Type: String
+    Description: ID da distribuicao CloudFront (output DistributionId da stack principal).
+
+Resources:
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpirarArtefatosAntigos
+            Status: Enabled
+            ExpirationInDays: 30
+            NoncurrentVersionExpirationInDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - Key: Project
+          Value: portfolio-aws
+
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Role do CodePipeline do portfolio (menor privilegio).
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PortfolioPipeline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: UsarConexaoGitHub
+                Effect: Allow
+                Action:
+                  - codeconnections:UseConnection
+                  - codestar-connections:UseConnection
+                Resource: !Ref ConnectionArn
+              - Sid: ArtefatosDaPipeline
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:GetBucketVersioning
+                  - s3:PutObject
+                  - s3:PutObjectAcl
+                Resource:
+                  - !GetAtt ArtifactBucket.Arn
+                  - !Sub "${ArtifactBucket.Arn}/*"
+              - Sid: ExecutarCodeBuild
+                Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource: !GetAtt DeployProject.Arn
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Role do CodeBuild que publica o site (menor privilegio).
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PortfolioDeploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: LogsDoBuild
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/portfolio-aws-deploy"
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/portfolio-aws-deploy:*"
+              - Sid: LerArtefatoDaPipeline
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub "${ArtifactBucket.Arn}/*"
+              - Sid: ListarBucketDoSite
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:aws:s3:::${SiteBucketName}"
+              - Sid: SincronizarSite
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub "arn:aws:s3:::${SiteBucketName}/*"
+              - Sid: InvalidarCloudFront
+                Effect: Allow
+                Action: cloudfront:CreateInvalidation
+                Resource: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${DistributionId}"
+
+  DeployProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: portfolio-aws-deploy
+      Description: Sincroniza site/ para o S3 e invalida o CloudFront.
+      ServiceRole: !GetAtt DeployRole.Arn
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            build:
+              commands:
+                - echo "Publicando site/ em s3://$SITE_BUCKET"
+                - aws s3 sync site/ "s3://$SITE_BUCKET" --delete --only-show-errors
+                - aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*"
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        EnvironmentVariables:
+          - Name: SITE_BUCKET
+            Value: !Ref SiteBucketName
+          - Name: DISTRIBUTION_ID
+            Value: !Ref DistributionId
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: /aws/codebuild/portfolio-aws-deploy
+      TimeoutInMinutes: 15
+      Tags:
+        - Key: Project
+          Value: portfolio-aws
+
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: portfolio-aws
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref ArtifactBucket
+      Triggers:
+        - ProviderType: CodeStarSourceConnection
+          GitConfiguration:
+            SourceActionName: GitHub
+            Push:
+              - Branches:
+                  Includes:
+                    - !Ref BranchName
+                FilePaths:
+                  Includes:
+                    - site/**
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHub
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeStarSourceConnection
+                Version: "1"
+              Configuration:
+                ConnectionArn: !Ref ConnectionArn
+                FullRepositoryId: !Ref FullRepositoryId
+                BranchName: !Ref BranchName
+                DetectChanges: "false"
+              OutputArtifacts:
+                - Name: SourceArtifact
+              RunOrder: 1
+        - Name: Deploy
+          Actions:
+            - Name: PublicarSite
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: "1"
+              Configuration:
+                ProjectName: !Ref DeployProject
+              InputArtifacts:
+                - Name: SourceArtifact
+              RunOrder: 1
+      Tags:
+        - Key: Project
+          Value: portfolio-aws
+
+Outputs:
+  PipelineName:
+    Description: Nome da pipeline criada.
+    Value: !Ref Pipeline
+  DeployProjectName:
+    Description: Projeto CodeBuild que executa o deploy.
+    Value: !Ref DeployProject
+  ArtifactBucketName:
+    Description: Bucket de artefatos da pipeline.
+    Value: !Ref ArtifactBucket
